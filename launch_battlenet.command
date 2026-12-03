@@ -1,12 +1,14 @@
 #!/bin/bash
 # launch_battlenet.command
-# 版本: 2.0.0
+# 版本: 2.0.1
 # 变更:
 #   - 主菜单增加“设置”，可修改外服/国服战网路径、外服/国服魔兽世界路径，支持恢复默认。
 #   - 设置保存在 ~/Library/Application Support/BattleNetLauncher/settings.conf，
 #     启动程序本身可放在任意路径运行。
 #   - 启动时检测战网/魔兽世界所在的外接硬盘是否已挂载，未挂载则提示并可重试。
 #   - 战网启动并注册路径成功后，提示按空格键关闭命令行窗口。
+#   - 2.0.1: 注册时按 Agent 进程的 --session 匹配同会话 token（避免串用旧 token）；
+#            失败会在 90 秒内反复重试（每次重新取端口/token）；注册后复核 3 次并自动修复漂移。
 #
 # 原因: 两个战网共用一个 Battle.net Agent，WoW 安装路径由 Agent 持有；
 #       启动时需通过 Agent 接口注册所选区服的路径（配置文件只作辅助）。
@@ -256,56 +258,101 @@ PYEOF
     echo "正在通过 Agent 注册 WoW 路径..."
 
     REG_WOW="$WOW" /usr/bin/python3 - <<'PYEOF'
-import glob, json, os, re, subprocess, sys, time, urllib.request
+import glob, json, os, re, subprocess, sys, time, urllib.request, urllib.error
 
-wow = os.environ["REG_WOW"]
+AGENT_ROOT = os.environ.get("AGENT_ROOT", "/Users/Shared/Battle.net/Agent")
 AGENT_PAT = "Battle.net/Agent/.*Agent.app/Contents/MacOS/Agent"
+DEADLINE = int(os.environ.get("AGENT_DEADLINE", "90"))
 
-def agent_pid():
-    out = subprocess.run(["pgrep", "-f", AGENT_PAT], capture_output=True, text=True).stdout.split()
-    return out[0] if out else None
 
-def agent_port(pid):
+def agent_sessions():
+    # 返回 [(pid, session)]，session 取自进程命令行 --session=N
+    pids = subprocess.run(["pgrep", "-f", AGENT_PAT], capture_output=True, text=True).stdout.split()
+    res = []
+    for pid in pids:
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+        m = re.search(r"--session=(\d+)", cmd)
+        if m:
+            res.append((pid, m.group(1)))
+    return res
+
+
+def port_for(pid):
     out = subprocess.run(["lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN"],
                          capture_output=True, text=True).stdout
     m = re.search(r"127\.0\.0\.1:(\d+)", out)
     return m.group(1) if m else None
 
-def agent_token():
-    logs = sorted(glob.glob("/Users/Shared/Battle.net/Agent/Agent.*/Logs/Agent-*.log"), key=os.path.getmtime)
-    if not logs:
-        return None
-    toks = re.findall(r'"authorization": "(\d+)"', open(logs[-1], encoding="utf-8", errors="replace").read())
-    return toks[-1] if toks else None
 
-port = tok = None
-for _ in range(90):
-    pid = agent_pid()
-    if pid:
-        port = agent_port(pid)
-        tok = agent_token()
-        if port and tok:
-            break
-    time.sleep(1)
-if not (port and tok):
-    print("FAIL: 未能连接 Agent，WoW 路径未注册。")
-    sys.exit(1)
+def token_for(session):
+    # 只取与该会话 session 同一个 JSON 块中的 authorization，避免串到旧会话
+    logs = sorted(glob.glob(os.path.join(AGENT_ROOT, "Agent.*", "Logs", "Agent-*.log")),
+                  key=os.path.getmtime, reverse=True)
+    pat = re.compile(r'"authorization": "(\d+)",[^{}]*?"session": "%s"' % re.escape(session))
+    for f in logs:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            m = pat.search(fh.read())
+        if m:
+            return m.group(1)
+    return None
 
-base = f"http://127.0.0.1:{port}"
-def call(method, path, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    r = urllib.request.Request(base + path, data=data, method=method,
-        headers={"Authorization": tok, "Content-Type": "application/json"})
-    with urllib.request.urlopen(r, timeout=15) as resp:
-        return json.loads(resp.read().decode())
 
-call("POST", "/register", {"install_dir": wow, "uid": "wowf", "product_code": "wowf"})
-got = call("GET", "/game/wowf").get("install_dir")
-if got == wow:
-    print("OK: 已注册 WoW 路径: " + got)
-else:
-    print(f"FAIL: 注册后校验不一致: 期望 {wow}，实际 {got}")
-    sys.exit(1)
+def make_call(port, tok):
+    base = f"http://127.0.0.1:{port}"
+
+    def call(method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(base + path, data=data, method=method,
+                                   headers={"Authorization": tok, "Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+    return call
+
+
+def main():
+    wow = os.environ["REG_WOW"]
+    reg_body = {"install_dir": wow, "uid": "wowf", "product_code": "wowf"}
+    deadline = time.time() + DEADLINE
+    last = "Agent 未运行"
+    call = None
+    while time.time() < deadline:
+        try:
+            sess = agent_sessions()
+            if sess:
+                pid, session = sess[-1]
+                port, tok = port_for(pid), token_for(session)
+                if port and tok:
+                    call = make_call(port, tok)
+                    call("POST", "/register", reg_body)
+                    got = call("GET", "/game/wowf").get("install_dir")
+                    if got == wow:
+                        break
+                    last = f"注册后校验不一致: 期望 {wow}，实际 {got}"
+                else:
+                    last = "端口或 token 未就绪"
+        except Exception as e:
+            last = f"接口调用失败: {e}"
+        time.sleep(1)
+    else:
+        print("FAIL: " + last)
+        sys.exit(1)
+
+    print("OK: 已注册 WoW 路径: " + wow)
+    # 复核：Agent 可能用缓存值覆盖，连续检查 3 次，发现漂移则重新注册
+    for _ in range(3):
+        time.sleep(3)
+        try:
+            if call("GET", "/game/wowf").get("install_dir") != wow:
+                call("POST", "/register", reg_body)
+                print("WARN: 检测到路径被覆盖，已重新注册")
+        except Exception as e:
+            print(f"WARN: 复核失败: {e}")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+
 PYEOF
     if [ $? -ne 0 ]; then
         wait_space "注册 WoW 路径失败，请在战网中手动确认路径。" 1

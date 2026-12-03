@@ -1,12 +1,13 @@
 #!/bin/bash
 # launch_battlenet.command
-# 版本: 2.0.1
+# 版本: 2.0.2
 # 变更:
 #   - 主菜单增加“设置”，可修改外服/国服战网路径、外服/国服魔兽世界路径，支持恢复默认。
 #   - 设置保存在 ~/Library/Application Support/BattleNetLauncher/settings.conf，
 #     启动程序本身可放在任意路径运行。
 #   - 启动时检测战网/魔兽世界所在的外接硬盘是否已挂载，未挂载则提示并可重试。
 #   - 战网启动并注册路径成功后，提示按空格键关闭命令行窗口。
+#   - 2.0.2: 注册后正常退出并重新打开战网界面，使界面读取已注册的路径（界面启动时读取早于注册）。
 #   - 2.0.1: 注册时按 Agent 进程的 --session 匹配同会话 token（避免串用旧 token）；
 #            失败会在 90 秒内反复重试（每次重新取端口/token）；注册后复核 3 次并自动修复漂移。
 #
@@ -229,60 +230,7 @@ settings_menu() {
 }
 
 # ---------- 启动流程 ----------
-launch_battlenet() {
-    local REGION="$1" APP WOW p
-    if [ "$REGION" = "global" ]; then APP="$GLOBAL_APP"; WOW="$GLOBAL_WOW"
-    else APP="$CN_APP"; WOW="$CN_WOW"; fi
-
-    for p in "$APP" "$WOW"; do
-        [ -e "$p" ] || wait_space "错误：路径不存在：$p" 1
-    done
-
-    local GLOBAL_PAT="Battle.net.app/Contents/MacOS/Battle.net"
-    local CN_PAT="Battle.net_CN.app/Contents/MacOS/Battle.net"
-    # Agent 是两个战网共享的后台进程，会缓存 WoW 安装路径，必须一并退出
-    local AGENT_PAT="Battle.net/Agent/.*Agent.app/Contents/MacOS/Agent"
-    is_running() {
-        pgrep -f "$GLOBAL_PAT" >/dev/null 2>&1 || pgrep -f "$CN_PAT" >/dev/null 2>&1 || pgrep -f "$AGENT_PAT" >/dev/null 2>&1
-    }
-
-    if is_running; then
-        echo "正在退出已运行的战网..."
-        osascript -e 'tell application "Battle.net" to quit' >/dev/null 2>&1
-        osascript -e 'tell application "Battle.net_CN" to quit' >/dev/null 2>&1
-        for _ in $(seq 1 60); do is_running || break; sleep 0.5; done
-        if pgrep -f "$AGENT_PAT" >/dev/null 2>&1; then
-            pkill -TERM -f "$AGENT_PAT" >/dev/null 2>&1
-            for _ in $(seq 1 20); do pgrep -f "$AGENT_PAT" >/dev/null 2>&1 || break; sleep 0.5; done
-        fi
-        if is_running; then
-            wait_space "战网或 Agent 未能退出，已中止，配置未修改。请手动退出战网后重试。" 1
-        fi
-        sleep 2
-    fi
-
-    # 修改共享配置中的 WoW 路径（保留其余字段，改前备份）
-    if [ ! -f "$BNET_CONFIG" ]; then
-        wait_space "未找到战网配置文件：$BNET_CONFIG（请先正常启动一次战网）" 1
-    fi
-    mkdir -p "$BACKUP_DIR"
-    cp "$BNET_CONFIG" "$BACKUP_DIR/Battle.net.config.$(date +%Y%m%d_%H%M%S).bak"
-    CFG_PATH="$BNET_CONFIG" CFG_WOW="$WOW" /usr/bin/python3 - <<'PYEOF'
-import json, os
-path, wow = os.environ["CFG_PATH"], os.environ["CFG_WOW"]
-with open(path, "r", encoding="utf-8") as f:
-    data = json.load(f)
-games = data.setdefault("Games", {})
-for key in ("wow", "wow_classic", "wow_classic_era", "wow_classic_titan"):
-    games.setdefault(key, {})["InstallPath"] = wow
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=4, ensure_ascii=False)
-PYEOF
-
-    open -a "$APP"
-    echo "已启动: $APP"
-    echo "正在通过 Agent 注册 WoW 路径..."
-
+register_wow() {
     REG_WOW="$WOW" /usr/bin/python3 - <<'PYEOF'
 import glob, json, os, re, subprocess, sys, time, urllib.request, urllib.error
 
@@ -317,9 +265,9 @@ def token_for(session):
     pat = re.compile(r'"authorization": "(\d+)",[^{}]*?"session": "%s"' % re.escape(session))
     for f in logs:
         with open(f, encoding="utf-8", errors="replace") as fh:
-            m = pat.search(fh.read())
-        if m:
-            return m.group(1)
+            found = pat.findall(fh.read())
+        if found:
+            return found[-1]   # 同一会话的 token 可能轮换，取日志中最新的一个
     return None
 
 
@@ -380,9 +328,75 @@ if __name__ == "__main__":
     main()
 
 PYEOF
-    if [ $? -ne 0 ]; then
-        wait_space "注册 WoW 路径失败，请在战网中手动确认路径。" 1
+}
+
+launch_battlenet() {
+    local REGION="$1" APP WOW p
+    if [ "$REGION" = "global" ]; then APP="$GLOBAL_APP"; WOW="$GLOBAL_WOW"
+    else APP="$CN_APP"; WOW="$CN_WOW"; fi
+
+    for p in "$APP" "$WOW"; do
+        [ -e "$p" ] || wait_space "错误：路径不存在：$p" 1
+    done
+
+    local GLOBAL_PAT="Battle.net.app/Contents/MacOS/Battle.net"
+    local CN_PAT="Battle.net_CN.app/Contents/MacOS/Battle.net"
+    # Agent 是两个战网共享的后台进程，会缓存 WoW 安装路径，必须一并退出
+    local AGENT_PAT="Battle.net/Agent/.*Agent.app/Contents/MacOS/Agent"
+    is_running() {
+        pgrep -f "$GLOBAL_PAT" >/dev/null 2>&1 || pgrep -f "$CN_PAT" >/dev/null 2>&1 || pgrep -f "$AGENT_PAT" >/dev/null 2>&1
+    }
+
+    if is_running; then
+        echo "正在退出已运行的战网..."
+        osascript -e 'tell application "Battle.net" to quit' >/dev/null 2>&1
+        osascript -e 'tell application "Battle.net_CN" to quit' >/dev/null 2>&1
+        for _ in $(seq 1 60); do is_running || break; sleep 0.5; done
+        if pgrep -f "$AGENT_PAT" >/dev/null 2>&1; then
+            pkill -TERM -f "$AGENT_PAT" >/dev/null 2>&1
+            for _ in $(seq 1 20); do pgrep -f "$AGENT_PAT" >/dev/null 2>&1 || break; sleep 0.5; done
+        fi
+        if is_running; then
+            wait_space "战网或 Agent 未能退出，已中止，配置未修改。请手动退出战网后重试。" 1
+        fi
+        sleep 2
     fi
+
+    # 修改共享配置中的 WoW 路径（保留其余字段，改前备份）
+    if [ ! -f "$BNET_CONFIG" ]; then
+        wait_space "未找到战网配置文件：$BNET_CONFIG（请先正常启动一次战网）" 1
+    fi
+    mkdir -p "$BACKUP_DIR"
+    cp "$BNET_CONFIG" "$BACKUP_DIR/Battle.net.config.$(date +%Y%m%d_%H%M%S).bak"
+    CFG_PATH="$BNET_CONFIG" CFG_WOW="$WOW" /usr/bin/python3 - <<'PYEOF'
+import json, os
+path, wow = os.environ["CFG_PATH"], os.environ["CFG_WOW"]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+games = data.setdefault("Games", {})
+for key in ("wow", "wow_classic", "wow_classic_era", "wow_classic_titan"):
+    games.setdefault(key, {})["InstallPath"] = wow
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4, ensure_ascii=False)
+PYEOF
+
+    open -a "$APP"
+    echo "已启动: $APP"
+    echo "正在通过 Agent 注册 WoW 路径..."
+    register_wow || wait_space "注册 WoW 路径失败，请在战网中手动确认路径。" 1
+
+    # 界面启动时读取路径早于注册，需正常退出界面（保留 Agent）后重新打开，使其读取已注册的路径
+    echo "重启战网界面以刷新路径显示..."
+    APP_NAME=$(basename "$APP" .app)
+    osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1
+    for _ in $(seq 1 40); do
+        pgrep -f "$APP/Contents/MacOS/Battle.net$" >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    sleep 2
+    open -a "$APP"
+    echo "已重新打开: $APP"
+    register_wow || wait_space "重新注册 WoW 路径失败，请在战网中手动确认路径。" 1
     wait_space "战网已启动，WoW 路径已注册。" 0
 }
 
@@ -393,7 +407,7 @@ check_mounts
 while true; do
     clear
     MENU_ITEMS=("启动外服战网" "启动国服战网" "设置" "取消启动")
-    run_menu "战网启动器 v2.0.1" || { echo "已取消。"; exit 0; }
+    run_menu "战网启动器 v2.0.2" || { echo "已取消。"; exit 0; }
     case "$MENU_SEL" in
         0) launch_battlenet global ;;
         1) launch_battlenet cn ;;

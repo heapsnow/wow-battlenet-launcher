@@ -72,11 +72,37 @@ read_key() {
     esac
 }
 
+close_terminal_window() {
+    # 脚本退出后，关闭本 Terminal 标签页所在窗口（按 tty 精确匹配，不影响其它窗口）
+    local t
+    t=$(tty 2>/dev/null) || return 0
+    (
+        trap '' HUP
+        sleep 1
+        osascript - "$t" <<'OSA' >/dev/null 2>&1
+on run argv
+    set myTty to item 1 of argv
+    tell application "Terminal"
+        repeat with w in windows
+            try
+                if tty of selected tab of w is myTty then
+                    close w saving no
+                    return
+                end if
+            end try
+        end repeat
+    end tell
+end run
+OSA
+    ) &
+}
+
 wait_space() {
     echo ""
     echo "$1"
     echo "按空格键关闭此窗口..."
     while [ "$(read_key)" != "SPACE" ]; do :; done
+    close_terminal_window
     exit "${2:-0}"
 }
 
@@ -367,7 +393,7 @@ check_mounts
 while true; do
     clear
     MENU_ITEMS=("启动外服战网" "启动国服战网" "设置" "取消启动")
-    run_menu "战网启动器 v2.0.0" || { echo "已取消。"; exit 0; }
+    run_menu "战网启动器 v2.0.1" || { echo "已取消。"; exit 0; }
     case "$MENU_SEL" in
         0) launch_battlenet global ;;
         1) launch_battlenet cn ;;
